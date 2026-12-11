@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older. Habits live in shared_prefs (backed up). WebView storage holds
+     only a mirror of that data plus the Groq API key, so it is excluded from backups. -->
+<full-backup-content>
+    <exclude domain="root" path="app_webview/" />
+</full-backup-content>

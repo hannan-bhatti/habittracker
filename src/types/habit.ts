@@ -1,29 +1,49 @@
 import type React from 'react';
 
+/** JS Date.getDay() numbering: 0 = Sunday ... 6 = Saturday */
+export type Weekday = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+
+export interface GoalStep {
+  id: string;
+  label: string;
+}
+
+export type DailyGoal =
+  | { kind: 'check' }
+  | { kind: 'count'; target: number; unit: string }
+  | { kind: 'steps'; steps: GoalStep[] };
+
+export interface DayEntry {
+  count?: number; // check: 1, count: 0..n
+  stepIds?: string[]; // steps: ids ticked that day
+}
+
 export interface Habit {
   id: string;
   name: string;
   category: string;
   identity?: string; // Identity Statement: "I am the type of person who..."
-  targetPerWeek: number;
-  priorStreak: number;
-  bestStreakRecord: number;
+  days: Weekday[]; // scheduled weekdays
+  goal: DailyGoal;
+  entries: Record<string, DayEntry>; // keyed YYYY-MM-DD
+  priorStreak: number; // streak carried in from before the app; ends at first miss
+  priorBestStreak: number; // user-stated best before the app (floor only)
   note: string;
-  time: string; // e.g., "05:30", "07:00", "22:30"
-  location: string; // e.g., "Living Room Mat", "Prayer Rug / Mosque", "Home Desk"
-  stackedOnHabitId?: string; // ID of the anchor habit
-  // Persistent completions by YYYY-MM-DD date key: true
-  completedDates: Record<string, boolean>;
-  createdAt: string;
+  time: string; // "HH:mm"
+  location: string;
+  stackedOnHabitId?: string;
+  createdAt: string; // ISO; local date of this is the habit's start date
+  archivedAt?: string; // ISO; habit is inactive from this local date on
 }
 
 export interface HabitStats {
-  completedThisWeek: number;
-  completionRateThisWeek: number;
+  completedThisWeek: number; // scheduled days met this week
+  scheduledThisWeek: number; // scheduled (unfrozen) days in the visible week
+  completionRateThisWeek: number; // met / scheduled days elapsed so far
   currentStreak: number;
   longestStreak: number;
-  isTargetMet: boolean;
-  totalVotesCast: number; // Lifetime votes cast for this habit's identity
+  isTargetMet: boolean; // every scheduled day of the week met
+  totalVotesCast: number; // lifetime days the goal was met
 }
 
 export interface EnrichedHabit extends Habit {
@@ -44,10 +64,10 @@ export interface IdentitySummary {
 }
 
 export interface DayInfo {
-  key: string;       // "Mon", "Tue", etc.
-  label: string;     // "Mon"
-  full: string;      // "Monday"
-  dateStr: string;   // "YYYY-MM-DD"
+  key: string; // "Mon", "Tue", etc.
+  label: string; // "Mon"
+  full: string; // "Monday"
+  dateStr: string; // "YYYY-MM-DD"
   displayDate: string; // "Oct 15"
   dayNumber: number; // 15
   isToday: boolean;
@@ -60,6 +80,8 @@ export interface CategoryInfo {
   icon: React.ElementType;
   badgeClass: string;
   accent: string;
+  /** Muted dot colour (CSS colour value) used to tell habits apart on cards. */
+  dot: string;
 }
 
 export interface DailyChartPoint {
@@ -72,6 +94,7 @@ export interface DailyChartPoint {
   total: number;
   isSelected: boolean;
   isFuture: boolean;
+  isFrozen: boolean;
 }
 
 export interface NotificationConfig {
@@ -81,7 +104,7 @@ export interface NotificationConfig {
   soundEnabled: boolean;
   habitRemindersEnabled?: boolean;
   reminderLeadMinutes?: number; // Advance reminder minutes (e.g. 10m before). Default: 10
-  remindAtExactTime?: boolean;  // Also alert right at habit start time. Default: true
+  remindAtExactTime?: boolean; // Also alert right at habit start time. Default: true
 }
 
 export interface BadgeItem {
@@ -92,4 +115,37 @@ export interface BadgeItem {
   isUnlocked: boolean;
   progressText: string;
   progressPct: number;
+}
+
+export interface CoachSuggestedHabit {
+  name: string;
+  category: string;
+  identity?: string;
+  days: Weekday[];
+  goal: DailyGoal;
+  time: string;
+  location: string;
+  stackedOnHabitId?: string;
+  note: string;
+}
+
+export type CoachOfflineReason = 'no-key' | 'no-consent' | 'error' | 'offline-mode';
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  timestamp: string;
+  source?: 'cloud-llm' | 'local-coach';
+  offlineReason?: CoachOfflineReason;
+  suggestedHabit?: CoachSuggestedHabit;
+  habitAdded?: boolean;
+}
+
+export interface CoachSettings {
+  provider: 'groq' | 'local-only';
+  apiKey: string; // stored on device only, never in backups
+  model: string;
+  consentVersion?: number; // version of the data-sharing notice the user accepted
+  consentAt?: string;
 }

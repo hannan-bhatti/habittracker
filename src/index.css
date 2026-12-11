@@ -1,18 +1,73 @@
 @import "tailwindcss";
 
+/*
+  Calm redesign tokens (docs/specs/2026-12-12-calm-redesign.md).
+  The slate scale is remapped: 50-400 are warm off-white neutrals used in light mode,
+  700-950 are deep ink tones used in dark mode. Teal is the one flat accent.
+*/
 @theme {
   --breakpoint-xs: 420px;
+
+  --font-sans: 'Plus Jakarta Sans Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-serif: 'Fraunces Variable', Georgia, 'Times New Roman', serif;
+
+  --color-slate-50: #f7f6f2;
+  --color-slate-100: #efede8;
+  --color-slate-200: #e3e0d9;
+  --color-slate-300: #cdc9c0;
+  --color-slate-400: #9a968d;
+  --color-slate-500: #6f6c66;
+  --color-slate-600: #53514d;
+  --color-slate-700: #363b3e;
+  --color-slate-800: #232a2e;
+  --color-slate-900: #171e22;
+  --color-slate-950: #0f1518;
+
+  --color-teal-50: #edf6f4;
+  --color-teal-100: #d4ebe6;
+  --color-teal-200: #a9d6cd;
+  --color-teal-300: #78bdb1;
+  --color-teal-400: #57ab9e;
+  --color-teal-500: #2f8d80;
+  --color-teal-600: #21756b;
+  --color-teal-700: #1c5f57;
+  --color-teal-800: #194d47;
+  --color-teal-900: #163f3b;
+  --color-teal-950: #0b2623;
+
+  /* Muted category dots */
+  --color-cat-prayer: #2f8d80;
+  --color-cat-fitness: #c07a4a;
+  --color-cat-work: #5b7bb5;
+  --color-cat-health: #b5606e;
+  --color-cat-mind: #8a74b0;
+  --color-cat-personal: #a39445;
+
+  --animate-tick: tick 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-fade-up: fadeUp 0.22s ease-out;
+  --animate-sheet-up: sheetUp 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-ring-glow: ringGlow 1.2s ease-out;
 }
 
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-  letter-spacing: -0.01em;
+  font-family: var(--font-sans);
+  letter-spacing: -0.005em;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   -webkit-tap-highlight-color: transparent;
   user-select: none;
+  color-scheme: light;
+}
+
+:root.dark {
+  color-scheme: dark;
+}
+
+.font-serif {
+  font-variation-settings: 'SOFT' 100, 'WONK' 0;
+  letter-spacing: -0.01em;
 }
 
 input,
@@ -31,17 +86,45 @@ select,
 body {
   margin: 0;
   padding: 0;
-  background-color: #f8fafc;
-  color: #0f172a;
+  background-color: var(--color-slate-50);
+  color: var(--color-slate-900);
   overflow-x: hidden;
   padding-top: env(safe-area-inset-top, 0px);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
   transition: background-color 0.2s ease, color 0.2s ease;
 }
 
 body.dark {
-  background-color: #070b12;
-  color: #f8fafc;
+  background-color: var(--color-slate-950);
+  color: var(--color-slate-100);
+}
+
+@keyframes tick {
+  0% { transform: scale(0.7); opacity: 0; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+@keyframes fadeUp {
+  0% { transform: translateY(6px); opacity: 0; }
+  100% { transform: translateY(0); opacity: 1; }
+}
+
+@keyframes sheetUp {
+  0% { transform: translateY(24px); opacity: 0; }
+  100% { transform: translateY(0); opacity: 1; }
+}
+
+@keyframes ringGlow {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.06); }
+  100% { transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 @keyframes checkPop {
@@ -58,31 +141,8 @@ body.dark {
   }
 }
 
-@keyframes floatPlus {
-  0% {
-    opacity: 0;
-    transform: translateY(0) scale(0.8);
-  }
-  25% {
-    opacity: 1;
-    transform: translateY(-8px) scale(1.05);
-  }
-  80% {
-    opacity: 1;
-    transform: translateY(-16px) scale(1);
-  }
-  100% {
-    opacity: 0;
-    transform: translateY(-24px) scale(0.9);
-  }
-}
-
 .animate-check-pop {
   animation: checkPop 0.24s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
-}
-
-.animate-float-plus {
-  animation: floatPlus 0.9s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 @keyframes pulseGlow {
@@ -126,12 +186,12 @@ body.dark {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: var(--color-slate-300);
   border-radius: 9999px;
 }
 .dark ::-webkit-scrollbar-thumb {
-  background: #1e293b;
+  background: var(--color-slate-700);
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+  background: var(--color-slate-400);
 }

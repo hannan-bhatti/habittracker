@@ -1,16 +1,24 @@
-import React, { useMemo } from 'react';
-import { Calendar, Sparkles } from 'lucide-react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import type { Habit } from '../../types/habit';
 import { formatDateKey, parseDateKey, getTodayDateKey } from '../../utils/dateUtils';
+import { dayMetrics, totalVotes } from '../../domain/habits';
 
 interface HeatmapTabProps {
   habits: Habit[];
+  freezes: string[];
   todayKey?: string;
   onSelectDate: (dateStr: string) => void;
 }
 
-export const HeatmapTab: React.FC<HeatmapTabProps> = ({ habits, todayKey: propTodayKey, onSelectDate }) => {
+export const HeatmapTab: React.FC<HeatmapTabProps> = ({ habits, freezes, todayKey: propTodayKey, onSelectDate }) => {
   const todayKey = propTodayKey || getTodayDateKey();
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  // Open on the most recent weeks; older weeks are a swipe to the left
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, []);
 
   // Generate real 20-week historical grid ending on current week's Sunday
   const heatmapData = useMemo(() => {
@@ -28,7 +36,6 @@ export const HeatmapTab: React.FC<HeatmapTabProps> = ({ habits, todayKey: propTo
     const weeks = [];
     const curDate = new Date(startDate);
 
-    let totalCheckinsCount = 0;
 
     for (let w = 0; w < totalWeeks; w++) {
       const days = [];
@@ -36,15 +43,11 @@ export const HeatmapTab: React.FC<HeatmapTabProps> = ({ habits, todayKey: propTo
         const dateStr = formatDateKey(curDate);
         const isFuture = dateStr > todayKey;
 
-        // Calculate actual completions on this date
-        const completedCount = habits.filter(
-          (h) => Boolean(h.completedDates && h.completedDates[dateStr])
-        ).length;
-
-        totalCheckinsCount += completedCount;
-
-        const totalHabits = habits.length;
-        const pct = totalHabits > 0 ? (completedCount / totalHabits) * 100 : 0;
+        // Goals met out of habits scheduled that day
+        const metrics = dayMetrics(habits, dateStr, freezes);
+        const completedCount = metrics.met;
+        const totalHabits = metrics.active;
+        const pct = metrics.pct;
 
         let level = 0;
         if (completedCount > 0) {
@@ -60,7 +63,9 @@ export const HeatmapTab: React.FC<HeatmapTabProps> = ({ habits, todayKey: propTo
           level,
           completedCount,
           totalHabits,
-          pct: Math.round(pct),
+          pct,
+          isFrozen: metrics.frozen,
+          isRest: totalHabits === 0,
           isFuture,
           isToday: dateStr === todayKey
         });
@@ -70,65 +75,51 @@ export const HeatmapTab: React.FC<HeatmapTabProps> = ({ habits, todayKey: propTo
       weeks.push(days);
     }
 
+    const totalCheckinsCount = habits.reduce((acc, h) => acc + totalVotes(h), 0);
     return { weeks, totalCheckinsCount };
-  }, [habits, todayKey]);
+  }, [habits, freezes, todayKey]);
 
   const levelClasses: Record<number, string> = {
-    0: 'bg-slate-100 dark:bg-slate-800/80 border-slate-200/50 dark:border-slate-800',
-    1: 'bg-teal-200 dark:bg-teal-950/80 border-teal-300 dark:border-teal-900',
-    2: 'bg-teal-400 dark:bg-teal-800 border-teal-500 dark:border-teal-700',
-    3: 'bg-teal-600 dark:bg-teal-600 border-teal-700 dark:border-teal-500',
-    4: 'bg-teal-500 dark:bg-teal-400 border-teal-400 dark:border-teal-300 shadow-2xs'
+    0: 'bg-slate-100 dark:bg-slate-800',
+    1: 'bg-teal-100 dark:bg-teal-950',
+    2: 'bg-teal-300 dark:bg-teal-800',
+    3: 'bg-teal-500 dark:bg-teal-600',
+    4: 'bg-teal-700 dark:bg-teal-400'
   };
 
   const dayLabels = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 
   return (
-    <div className="p-5 sm:p-6 rounded-2xl bg-white dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-800/80 shadow-xs space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-100 dark:border-slate-800">
-        <div>
-          <h2 className="text-base sm:text-lg font-bold flex items-center gap-2 text-slate-900 dark:text-slate-100">
-            <Calendar className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-            <span>Consistency Heatmap (Last 20 Weeks)</span>
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Every green square represents real completed habits on that day.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-extrabold bg-teal-50 dark:bg-teal-950/70 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800">
-            <Sparkles className="w-3.5 h-3.5" />
-            {heatmapData.totalCheckinsCount} Lifetime Check-ins
-          </span>
-        </div>
+    <section className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800" aria-label="Last 20 weeks">
+      <div className="flex items-baseline justify-between gap-3">
+        <h2 className="font-serif text-xl font-semibold text-slate-900 dark:text-slate-50">Last 20 weeks</h2>
+        <span className="text-[13px] text-slate-500 dark:text-slate-400 tabular-nums">{heatmapData.totalCheckinsCount} {heatmapData.totalCheckinsCount === 1 ? 'vote' : 'votes'} in all</span>
       </div>
+      <p className="text-[13px] text-slate-500 dark:text-slate-400 mb-4">Darker means more of that day's habits were done. Tap a day to open it.</p>
 
-      {/* Grid Container */}
-      <div className="overflow-x-auto pb-2">
-        <div className="min-w-[620px] flex gap-2">
-          {/* Day of Week Labels */}
-          <div className="flex flex-col justify-between py-1 text-[10px] font-bold text-slate-400 select-none">
+      <div ref={scrollRef} className="overflow-x-auto pb-1 -mx-1 px-1">
+        <div className="min-w-[520px] flex gap-2">
+          <div className="flex flex-col gap-1 text-[11px] font-medium text-slate-400 select-none" aria-hidden="true">
             {dayLabels.map((l, i) => (
-              <span key={i} className="h-4 leading-4">{l}</span>
+              <span key={i} className="h-4 leading-4">
+                {l}
+              </span>
             ))}
           </div>
-
-          {/* 20 Week Columns */}
-          <div className="flex-1 flex gap-1.5">
+          <div className="flex-1 flex gap-1">
             {heatmapData.weeks.map((week, wIdx) => (
-              <div key={wIdx} className="flex-1 flex flex-col gap-1.5">
+              <div key={wIdx} className="flex-1 flex flex-col gap-1">
                 {week.map((d) => (
                   <button
                     key={d.dateStr}
                     type="button"
+                    disabled={d.isFuture}
                     onClick={() => onSelectDate(d.dateStr)}
-                    className={`h-4 rounded-md border transition-all cursor-pointer hover:scale-125 relative group ${
-                      levelClasses[d.level]
-                    } ${d.isToday ? 'ring-2 ring-teal-500 ring-offset-1 dark:ring-offset-slate-900' : ''} ${
-                      d.isFuture ? 'opacity-30 pointer-events-none' : ''
-                    }`}
-                    title={`${d.dateStr}: ${d.completedCount}/${d.totalHabits} completed (${d.pct}%)`}
-                    aria-label={`${d.dateStr}: ${d.completedCount} completed`}
+                    className={`h-4 rounded-[5px] cursor-pointer disabled:cursor-default ${
+                      d.isFrozen ? 'bg-sky-200 dark:bg-sky-900' : d.isRest ? 'bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800' : levelClasses[d.level]
+                    } ${d.isToday ? 'ring-2 ring-slate-500 dark:ring-slate-400 ring-offset-1 ring-offset-white dark:ring-offset-slate-900' : ''} ${d.isFuture ? 'opacity-30' : ''}`}
+                    title={d.isFrozen ? `${d.dateStr}: sick day` : d.isRest ? `${d.dateStr}: nothing scheduled` : `${d.dateStr}: ${d.completedCount} of ${d.totalHabits} done`}
+                    aria-label={d.isFrozen ? `${d.dateStr}, sick day` : `${d.dateStr}, ${d.completedCount} of ${d.totalHabits} done`}
                   />
                 ))}
               </div>
@@ -137,21 +128,15 @@ export const HeatmapTab: React.FC<HeatmapTabProps> = ({ habits, todayKey: propTo
         </div>
       </div>
 
-      {/* Legend */}
-      <div className="flex items-center justify-between text-xs text-slate-400 pt-2 border-t border-slate-100 dark:border-slate-800">
-        <span className="text-[11px]">Click any cell to navigate to that day</span>
-        <div className="flex items-center gap-2">
-          <span className="text-[10px]">Less</span>
-          <div className="flex gap-1">
-            <span className="w-3 h-3 rounded-xs bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700" />
-            <span className="w-3 h-3 rounded-xs bg-teal-200 dark:bg-teal-950 border border-teal-300 dark:border-teal-900" />
-            <span className="w-3 h-3 rounded-xs bg-teal-400 dark:bg-teal-800 border border-teal-500 dark:border-teal-700" />
-            <span className="w-3 h-3 rounded-xs bg-teal-600 dark:bg-teal-600 border border-teal-700 dark:border-teal-500" />
-            <span className="w-3 h-3 rounded-xs bg-teal-500 dark:bg-teal-400 border border-teal-400 dark:border-teal-300" />
-          </div>
-          <span className="text-[10px]">More</span>
-        </div>
+      <div className="mt-3 flex items-center justify-end gap-1.5 text-[11px] text-slate-400" aria-hidden="true">
+        <span>Less</span>
+        {[0, 1, 2, 3, 4].map((l) => (
+          <span key={l} className={`w-3 h-3 rounded-[4px] ${levelClasses[l]}`} />
+        ))}
+        <span>More</span>
+        <span className="ml-2 w-3 h-3 rounded-[4px] bg-sky-200 dark:bg-sky-900" />
+        <span>Sick day</span>
       </div>
-    </div>
+    </section>
   );
 };

@@ -1,5 +1,5 @@
 import type React from 'react';
-import { BookOpen } from 'lucide-react';
+import { useId } from 'react';
 
 interface DailyReflectionCardProps {
   selectedDateStr: string;
@@ -8,29 +8,21 @@ interface DailyReflectionCardProps {
   onChangeJournal: (dateStr: string, text: string) => void;
 }
 
-export const DailyReflectionCard: React.FC<DailyReflectionCardProps> = ({
-  selectedDateStr,
-  selectedDisplayDate,
-  journalText,
-  onChangeJournal
-}) => {
+export const DailyReflectionCard: React.FC<DailyReflectionCardProps> = ({ selectedDateStr, journalText, onChangeJournal }) => {
+  const id = useId();
   return (
-    <div className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-800/80 shadow-xs space-y-2">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <BookOpen className="w-4 h-4 text-teal-600 dark:text-teal-400" />
-          <span className="text-xs font-bold uppercase tracking-wider text-teal-700 dark:text-teal-300">
-            Daily Reflection ({selectedDisplayDate})
-          </span>
-        </div>
-        <span className="text-[11px] text-slate-400">1 sentence reflection</span>
-      </div>
-      <input
-        type="text"
+    <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800">
+      <label htmlFor={id} className="block font-serif text-lg font-semibold text-slate-900 dark:text-slate-50">
+        Reflection
+      </label>
+      <p className="text-[13px] text-slate-500 dark:text-slate-400 mb-2">One sentence on what went well.</p>
+      <textarea
+        id={id}
+        rows={2}
         value={journalText}
         onChange={(e) => onChangeJournal(selectedDateStr, e.target.value)}
-        placeholder="What went well today? (e.g., Focused morning work, prayed on time, calm mindset...)"
-        className="w-full px-3.5 py-2.5 rounded-xl text-xs sm:text-sm bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:border-teal-500 focus:bg-white dark:focus:bg-slate-900 transition-colors"
+        placeholder="Prayed Fajr on time, calm morning…"
+        className="w-full resize-none px-3.5 py-3 rounded-2xl text-[15px] bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-teal-500 transition-colors"
       />
     </div>
   );

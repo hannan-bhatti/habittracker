@@ -1,165 +1,177 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import {
-  Flame,
-  Sparkles,
-  Award,
-  Layers,
-  LayoutDashboard,
-  Calendar,
-  UserCheck
-} from 'lucide-react';
-import confetti from 'canvas-confetti';
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import { Flame, Sparkles, Award, Layers, BookOpen, Footprints } from 'lucide-react';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { SplashScreen } from '@capacitor/splash-screen';
-import { scheduleAllNotifications } from './utils/notificationUtils';
 
 import type {
   Habit,
   EnrichedHabit,
   DailyChartPoint,
   BadgeItem,
-  NotificationConfig
+  NotificationConfig,
+  ChatMessage,
+  CoachSettings,
+  CoachSuggestedHabit
 } from './types/habit';
 import { CATEGORIES } from './constants/categories';
-
-import {
-  getWeekDates,
-  getWeekOffsetForDate,
-  getTodayDateKey,
-  parseDateKey
-} from './utils/dateUtils';
+import { getWeekDates, getWeekOffsetForDate, getTodayDateKey } from './utils/dateUtils';
 import { triggerHaptic } from './utils/haptics';
 import { playCompletionChime, playUncheckTone } from './utils/soundUtils';
+import { pushBackHandler } from './utils/backStack';
 import {
+  applyEntryChange,
   calculateHabitStats,
-  calculateOverallDailyStreak,
-  calculateIdentitySummaries
-} from './utils/streakUtils';
+  calculateIdentitySummaries,
+  changeGoal,
+  dayMetrics,
+  isArchived,
+  overallStreak as computeOverallStreak,
+  progressOn,
+  templateHabits,
+  toggleFreeze,
+  totalVotes,
+  weekVolume,
+  type EntryChange,
+  type LockReason
+} from './domain/habits';
+import { resolveTheme, THEME_CHROME, type ThemeSetting } from './domain/theme';
+import { planReminders } from './domain/reminders';
+import { requestReminderPermission, syncReminders } from './utils/notificationUtils';
 import {
   loadHabitsFromStorage,
   saveHabitsToStorage,
-  clearAllHabitsFromStorage,
+  loadFreezesFromStorage,
+  saveFreezesToStorage,
   loadJournalsFromStorage,
   saveJournalsToStorage,
   loadNotificationsFromStorage,
   saveNotificationsToStorage,
-  loadDarkModeFromStorage,
-  saveDarkModeToStorage,
-  getInitialHabits,
+  loadThemeFromStorage,
+  saveThemeToStorage,
   loadCustomIdentitiesFromStorage,
   saveCustomIdentitiesToStorage,
   loadDeletedIdentitiesFromStorage,
   saveDeletedIdentitiesToStorage,
-  hydrateNativeStorage
+  hydrateNativeStorage,
+  loadChatHistoryFromStorage,
+  saveChatHistoryToStorage,
+  loadCoachSettingsFromStorage,
+  saveCoachSettingsToStorage,
+  type BackupData
 } from './utils/storageUtils';
+import { askHabitCoach, COACH_CONSENT_VERSION } from './utils/coachEngine';
 
 import { Header } from './components/Header';
-import { WeekNavigator } from './components/WeekNavigator';
-import { DashboardStats } from './components/DashboardStats';
-import { DailyReflectionCard } from './components/DailyReflectionCard';
-import { HabitTable } from './components/HabitTable';
+import { BottomNav, type AppTab } from './components/BottomNav';
+import { TodayView } from './components/today/TodayView';
+import { HabitDetailSheet } from './components/today/HabitDetailSheet';
+import { DayEntrySheet } from './components/DayEntrySheet';
 import { WeeklyChart } from './components/WeeklyChart';
+import { WeekSummaryCard } from './components/progress/WeekSummaryCard';
+import { MilestoneRow } from './components/progress/MilestoneRow';
 import { IdentityTab } from './components/tabs/IdentityTab';
 import { StacksTab } from './components/tabs/StacksTab';
 import { HeatmapTab } from './components/tabs/HeatmapTab';
-import { BadgesTab } from './components/tabs/BadgesTab';
-import { HabitModal } from './components/modals/HabitModal';
-import { NotificationModal } from './components/modals/NotificationModal';
-import { BackupModal } from './components/modals/BackupModal';
+import { CoachChat } from './components/CoachChat';
+import { HabitFormSheet } from './components/modals/HabitFormSheet';
+import { SettingsScreen } from './components/settings/SettingsScreen';
+
+const LOCK_MESSAGES: Record<LockReason, string> = {
+  future: "You can't log a day that hasn't happened yet.",
+  'too-old': 'Only today and the past 7 days can be edited.',
+  'before-start': "This habit didn't exist yet on that day.",
+  archived: "Archived habits can't be edited."
+};
+
+function newId(prefix: string): string {
+  const rand = typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : Math.random().toString(36).slice(2);
+  return `${prefix}_${rand}`;
+}
+
+const systemPrefersDark = () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches === true;
 
 export default function App() {
-  // Theme & Notifications initial state (single source of truth for soundEnabled)
-  const [isDarkMode, setIsDarkMode] = useState<boolean>(() => loadDarkModeFromStorage());
+  // Loaded synchronously from localStorage, then replaced by native storage on hydration
+  const [isHydrated, setIsHydrated] = useState(false);
+  const [theme, setTheme] = useState<ThemeSetting>(() => loadThemeFromStorage());
+  const [systemDark, setSystemDark] = useState<boolean>(systemPrefersDark);
+  const resolvedTheme = resolveTheme(theme, systemDark);
   const [notifications, setNotifications] = useState<NotificationConfig>(() => loadNotificationsFromStorage());
   const soundEnabled = notifications.soundEnabled ?? true;
 
-  // Reactive current date key (auto-updates on midnight rollover / app resume)
   const [todayKey, setTodayKey] = useState<string>(() => getTodayDateKey());
-
-  // Active View Tab: 'dashboard' | 'identity' | 'stacks' | 'heatmap' | 'badges'
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'identity' | 'stacks' | 'heatmap' | 'badges'>('dashboard');
-
-  // Multi-week navigation state
+  const [activeTab, setActiveTab] = useState<AppTab>('today');
   const [weekOffset, setWeekOffset] = useState<number>(0);
   const [selectedDateStr, setSelectedDateStr] = useState<string>(() => getTodayDateKey());
+  const [reminderTick, setReminderTick] = useState(0);
 
-  // Core Data
   const [habits, setHabits] = useState<Habit[]>(() => loadHabitsFromStorage());
+  const [freezes, setFreezes] = useState<string[]>(() => loadFreezesFromStorage());
   const [dailyJournals, setDailyJournals] = useState<Record<string, string>>(() => loadJournalsFromStorage());
   const [customIdentities, setCustomIdentities] = useState<string[]>(() => loadCustomIdentitiesFromStorage());
   const [deletedIdentities, setDeletedIdentities] = useState<string[]>(() => loadDeletedIdentitiesFromStorage());
   const [preselectedIdentity, setPreselectedIdentity] = useState<string>('');
 
-  // Filter & Search
-  const [selectedCategory, setSelectedCategory] = useState<string>('All');
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>(() => loadChatHistoryFromStorage());
+  const [coachSettings, setCoachSettings] = useState<CoachSettings>(() => loadCoachSettingsFromStorage());
+  const [isCoachLoading, setIsCoachLoading] = useState<boolean>(false);
 
-  // UI feedback & animations
-  const [celebrationToast, setCelebrationToast] = useState<string | null>(null);
-  const [popEffects, setPopEffects] = useState<Record<string, number>>({});
-  const [logoTapped, setLogoTapped] = useState<boolean>(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [celebrateKey, setCelebrateKey] = useState<number | undefined>(undefined);
 
-  // Modals
-  const [isHabitModalOpen, setIsHabitModalOpen] = useState<boolean>(false);
+  const [isHabitFormOpen, setIsHabitFormOpen] = useState<boolean>(false);
   const [editingHabit, setEditingHabit] = useState<Habit | null>(null);
-  const [isNotifModalOpen, setIsNotifModalOpen] = useState<boolean>(false);
-  const [isBackupModalOpen, setIsBackupModalOpen] = useState<boolean>(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [detailHabitId, setDetailHabitId] = useState<string | null>(null);
+  const [entrySheet, setEntrySheet] = useState<{ habitId: string; dateStr: string } | null>(null);
 
-  // Hydration ref to prevent wiping native storage before startup load completes
-  const isHydratedRef = useRef<boolean>(false);
-
-  // Sync Dark Mode class with body & Android status bar
+  // ---------------------------------------------------------------------------
+  // Startup: hydrate from native storage while the splash screen is still up
+  // ---------------------------------------------------------------------------
   useEffect(() => {
-    saveDarkModeToStorage(isDarkMode);
-
-    if (isDarkMode) {
-      document.documentElement.classList.add('dark');
-      document.body.classList.add('dark');
-      StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
-      StatusBar.setBackgroundColor({ color: '#070b12' }).catch(() => {});
-    } else {
-      document.documentElement.classList.remove('dark');
-      document.body.classList.remove('dark');
-      StatusBar.setStyle({ style: Style.Light }).catch(() => {});
-      StatusBar.setBackgroundColor({ color: '#f8fafc' }).catch(() => {});
-    }
-  }, [isDarkMode]);
-
-  // Hide Native Splash on Mount & Hydrate from Native Android SharedPreferences
-  useEffect(() => {
-    SplashScreen.hide().catch(() => {});
-    triggerHaptic('light');
-
     let isMounted = true;
+    const fallback = setTimeout(() => SplashScreen.hide().catch(() => {}), 4000);
     hydrateNativeStorage().then((data) => {
       if (!isMounted) return;
-      if (data.habits !== undefined) {
-        setHabits(data.habits);
-      }
-      if (data.journals !== undefined) {
-        setDailyJournals(data.journals);
-      }
-      if (data.notifications !== undefined) {
-        setNotifications(data.notifications);
-      }
-      if (data.isDarkMode !== undefined) {
-        setIsDarkMode(data.isDarkMode);
-      }
-      if (data.customIdentities !== undefined) {
-        setCustomIdentities(data.customIdentities);
-      }
-      if (data.deletedIdentities !== undefined) {
-        setDeletedIdentities(data.deletedIdentities);
-      }
-      isHydratedRef.current = true;
+      if (data.habits !== undefined) setHabits(data.habits);
+      if (data.freezes !== undefined) setFreezes(data.freezes);
+      if (data.journals !== undefined) setDailyJournals(data.journals);
+      if (data.notifications !== undefined) setNotifications(data.notifications);
+      if (data.theme !== undefined) setTheme(data.theme);
+      if (data.customIdentities !== undefined) setCustomIdentities(data.customIdentities);
+      if (data.deletedIdentities !== undefined) setDeletedIdentities(data.deletedIdentities);
+      if (data.chatHistory !== undefined) setChatMessages(data.chatHistory);
+      if (data.coachSettings !== undefined) setCoachSettings(data.coachSettings);
+      setIsHydrated(true);
+      clearTimeout(fallback);
+      SplashScreen.hide({ fadeOutDuration: 200 }).catch(() => {});
     });
-
     return () => {
       isMounted = false;
+      clearTimeout(fallback);
     };
   }, []);
 
-  // Keep todayKey fresh across midnight rollovers and Android background resumes
+  // Theme: follow the phone unless overridden
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!mq) return;
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    const dark = resolvedTheme === 'dark';
+    document.documentElement.classList.toggle('dark', dark);
+    document.body.classList.toggle('dark', dark);
+    const color = THEME_CHROME[resolvedTheme].background;
+    document.querySelectorAll('meta[name="theme-color"]').forEach((m) => m.setAttribute('content', color));
+    StatusBar.setStyle({ style: dark ? Style.Dark : Style.Light }).catch(() => {});
+    StatusBar.setBackgroundColor({ color }).catch(() => {});
+  }, [resolvedTheme]);
+
+  // Midnight rollover and app resume
   useEffect(() => {
     const checkDateRollover = () => {
       const freshToday = getTodayDateKey();
@@ -171,17 +183,15 @@ export default function App() {
         return prevToday;
       });
     };
-
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         checkDateRollover();
+        setReminderTick((t) => t + 1);
       }
     };
-
     window.addEventListener('focus', checkDateRollover);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     const interval = setInterval(checkDateRollover, 60_000);
-
     return () => {
       window.removeEventListener('focus', checkDateRollover);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -189,783 +199,605 @@ export default function App() {
     };
   }, []);
 
-  // Prevent background scrolling when modals are open
+  // Persistence (only after hydration, so startup never overwrites native data)
   useEffect(() => {
-    const isAnyModalOpen = isHabitModalOpen || isNotifModalOpen || isBackupModalOpen;
-    document.body.style.overflow = isAnyModalOpen ? 'hidden' : '';
-    return () => {
-      document.body.style.overflow = '';
-    };
-  }, [isHabitModalOpen, isNotifModalOpen, isBackupModalOpen]);
+    if (isHydrated) saveHabitsToStorage(habits);
+  }, [habits, isHydrated]);
+  useEffect(() => {
+    if (isHydrated) saveFreezesToStorage(freezes);
+  }, [freezes, isHydrated]);
+  useEffect(() => {
+    if (isHydrated) saveJournalsToStorage(dailyJournals);
+  }, [dailyJournals, isHydrated]);
+  useEffect(() => {
+    if (isHydrated) saveNotificationsToStorage(notifications);
+  }, [notifications, isHydrated]);
+  useEffect(() => {
+    if (isHydrated) saveThemeToStorage(theme);
+  }, [theme, isHydrated]);
+  useEffect(() => {
+    if (isHydrated) saveChatHistoryToStorage(chatMessages);
+  }, [chatMessages, isHydrated]);
+  useEffect(() => {
+    if (isHydrated) saveCoachSettingsToStorage(coachSettings);
+  }, [coachSettings, isHydrated]);
+  useEffect(() => {
+    if (isHydrated) saveCustomIdentitiesToStorage(customIdentities);
+  }, [customIdentities, isHydrated]);
+  useEffect(() => {
+    if (isHydrated) saveDeletedIdentitiesToStorage(deletedIdentities);
+  }, [deletedIdentities, isHydrated]);
 
-  // Persist habits (only after native hydration is ready)
+  // Reminders: replanned when anything reminder-relevant changes; the adapter skips identical plans
   useEffect(() => {
-    if (!isHydratedRef.current) return;
-    saveHabitsToStorage(habits);
-  }, [habits]);
+    if (!isHydrated) return;
+    const plan = planReminders({ habits, config: notifications, now: new Date(), freezes });
+    void syncReminders(plan);
+  }, [habits, notifications, freezes, todayKey, reminderTick, isHydrated]);
 
-  // Persist journals
   useEffect(() => {
-    if (!isHydratedRef.current) return;
-    saveJournalsToStorage(dailyJournals);
-  }, [dailyJournals]);
-
-  // Persist notifications config
-  useEffect(() => {
-    if (!isHydratedRef.current) return;
-    saveNotificationsToStorage(notifications);
-  }, [notifications]);
-
-  // Synchronize scheduled per-habit notifications whenever habits or reminder settings change
-  useEffect(() => {
-    if (!isHydratedRef.current) return;
-    if (notifications.enabled) {
-      scheduleAllNotifications(notifications, habits).catch(() => {});
-    }
-  }, [habits, notifications]);
-
-  // Auto-dismiss celebration toast
-  useEffect(() => {
-    if (!celebrationToast) return;
-    const timer = setTimeout(() => setCelebrationToast(null), 2500);
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 2600);
     return () => clearTimeout(timer);
-  }, [celebrationToast]);
+  }, [toast]);
 
-  const showToast = useCallback((msg: string) => {
-    setCelebrationToast(msg);
+  const showToast = useCallback((msg: string) => setToast(msg), []);
+
+  const goToTab = useCallback((tab: AppTab) => {
+    setActiveTab(tab);
+    window.scrollTo({ top: 0 });
   }, []);
 
-  const triggerCelebration = useCallback(() => {
-    try {
-      confetti({
-        particleCount: 50,
-        spread: 60,
-        origin: { y: 0.8 },
-        colors: ['#0d9488', '#14b8a6', '#0284c7', '#38bdf8']
-      });
-    } catch {
-      // Ignored
-    }
-  }, []);
+  // Android back: from another tab, return to Today
+  useEffect(() => {
+    if (activeTab === 'today') return;
+    return pushBackHandler(() => goToTab('today'));
+  }, [activeTab, goToTab]);
 
-  // Compute 7 days for the active week view
+  // ---------------------------------------------------------------------------
+  // Derived data
+  // ---------------------------------------------------------------------------
   const weekDays = useMemo(() => getWeekDates(weekOffset, todayKey), [weekOffset, todayKey]);
+  const activeHabits = useMemo(() => habits.filter((h) => !isArchived(h)), [habits]);
 
-  // Handle week offset changes synchronously without setState in effect
-  const handleChangeWeekOffset = (newOffset: number) => {
-    setWeekOffset(newOffset);
-    const newWeekDays = getWeekDates(newOffset, todayKey);
-    const todayDay = newWeekDays.find((d) => d.isToday);
-    setSelectedDateStr(todayDay ? todayDay.dateStr : newWeekDays[0].dateStr);
-  };
+  const enrichedAll = useMemo(() => {
+    const habitMap = new Map(habits.map((h) => [h.id, h]));
+    return habits.map(
+      (h): EnrichedHabit => ({
+        ...h,
+        stats: calculateHabitStats(h, weekDays, todayKey, freezes),
+        stackedAnchorHabit: h.stackedOnHabitId ? habitMap.get(h.stackedOnHabitId) : undefined
+      })
+    );
+  }, [habits, weekDays, todayKey, freezes]);
+  const enrichedActive = useMemo(() => enrichedAll.filter((h) => !isArchived(h)), [enrichedAll]);
 
-  // Enriched Habits with week stats & stacked anchor resolution
-  const enrichedHabits = useMemo(() => {
-    const habitMap = new Map<string, Habit>();
-    habits.forEach((h) => habitMap.set(h.id, h));
+  // Archived habits keep casting their past votes
+  const identitySummaries = useMemo(() => calculateIdentitySummaries(enrichedAll, customIdentities), [enrichedAll, customIdentities]);
 
-    return habits.map((h): EnrichedHabit => ({
-      ...h,
-      stats: calculateHabitStats(h, weekDays, todayKey),
-      stackedAnchorHabit: h.stackedOnHabitId ? habitMap.get(h.stackedOnHabitId) : undefined
-    }));
-  }, [habits, weekDays, todayKey]);
-
-  // Category counts computed from all habits (so switching category filter doesn't zero out other tabs)
-  const categoryCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    habits.forEach((h) => {
-      counts[h.category] = (counts[h.category] || 0) + 1;
-    });
-    return counts;
-  }, [habits]);
-
-  // Identity Summaries aggregating votes per identity (including custom-defined identities)
-  const identitySummaries = useMemo(() => {
-    return calculateIdentitySummaries(enrichedHabits, customIdentities);
-  }, [enrichedHabits, customIdentities]);
-
-  // Filtered Habits by category & search
-  const filteredHabits = useMemo(() => {
-    return enrichedHabits.filter((h) => {
-      const matchesCat = selectedCategory === 'All' || h.category === selectedCategory;
-      const q = searchQuery.toLowerCase().trim();
-      const matchesQuery =
-        !q ||
-        h.name.toLowerCase().includes(q) ||
-        h.category.toLowerCase().includes(q) ||
-        (h.location && h.location.toLowerCase().includes(q)) ||
-        (h.note && h.note.toLowerCase().includes(q));
-      return matchesCat && matchesQuery;
-    });
-  }, [enrichedHabits, selectedCategory, searchQuery]);
-
-  // Habit Stacking Chains
   const habitStacksChains = useMemo(() => {
-    const chains: Array<{ anchor: Habit; stacked: EnrichedHabit[] }> = [];
-    const stackedHabits = enrichedHabits.filter((h) => h.stackedAnchorHabit);
     const anchorMap = new Map<string, EnrichedHabit[]>();
-
-    stackedHabits.forEach((sh) => {
+    enrichedActive.forEach((sh) => {
       if (sh.stackedAnchorHabit) {
         const arr = anchorMap.get(sh.stackedAnchorHabit.id) || [];
         arr.push(sh);
         anchorMap.set(sh.stackedAnchorHabit.id, arr);
       }
     });
-
+    const chains: Array<{ anchor: Habit; stacked: EnrichedHabit[] }> = [];
     anchorMap.forEach((stacked, anchorId) => {
       const anchor = habits.find((h) => h.id === anchorId);
-      if (anchor) {
-        chains.push({ anchor, stacked });
-      }
+      if (anchor) chains.push({ anchor, stacked });
     });
-
     return chains;
-  }, [enrichedHabits, habits]);
+  }, [enrichedActive, habits]);
 
-  // Daily Chart Points & Metrics
-  const dashboardMetrics = useMemo(() => {
-    const totalHabits = habits.length;
+  const overallStreak = useMemo(() => computeOverallStreak(habits, todayKey, freezes), [habits, todayKey, freezes]);
+  const selectedMetrics = useMemo(() => dayMetrics(habits, selectedDateStr, freezes), [habits, selectedDateStr, freezes]);
 
+  const weekData = useMemo(() => {
     const dailyChartData: DailyChartPoint[] = weekDays.map((d) => {
-      const completed = habits.filter((h) => Boolean(h.completedDates && h.completedDates[d.dateStr])).length;
-      const percentage = totalHabits > 0 ? Math.round((completed / totalHabits) * 100) : 0;
+      const m = dayMetrics(habits, d.dateStr, freezes);
       return {
         day: d.label,
         fullDay: d.full,
         date: d.displayDate,
         dateStr: d.dateStr,
-        percentage,
-        completed,
-        total: totalHabits,
+        percentage: m.pct,
+        completed: m.met,
+        total: m.active,
         isSelected: d.dateStr === selectedDateStr,
-        isFuture: d.isFuture
+        isFuture: d.isFuture,
+        isFrozen: m.frozen
       };
     });
-
-    const selectedPoint = dailyChartData.find((p) => p.dateStr === selectedDateStr) || dailyChartData[0];
-    const selectedDayDone = selectedPoint ? selectedPoint.completed : 0;
-    const selectedDayPct = selectedPoint ? selectedPoint.percentage : 0;
-
-    const totalCheckinsWeek = dailyChartData.reduce((acc, d) => acc + d.completed, 0);
-    const totalPossibleWeek = totalHabits * 7;
-    const weeklyCompletionPct = totalPossibleWeek > 0 ? Math.round((totalCheckinsWeek / totalPossibleWeek) * 100) : 0;
-
-    // Calculate overall daily streak accurately without magic numbers
-    const overallStreak = calculateOverallDailyStreak(habits, todayKey);
-
-    const sortedByBest = [...enrichedHabits].sort((a, b) => {
-      if (b.stats.completionRateThisWeek !== a.stats.completionRateThisWeek) {
-        return b.stats.completionRateThisWeek - a.stats.completionRateThisWeek;
-      }
-      return b.stats.currentStreak - a.stats.currentStreak;
+    const volume = weekVolume(habits, weekDays, todayKey, freezes);
+    const bestHabit =
+      [...enrichedActive]
+        .filter((h) => h.stats.completedThisWeek > 0)
+        .sort((a, b) => b.stats.completionRateThisWeek - a.stats.completionRateThisWeek || b.stats.currentStreak - a.stats.currentStreak)[0] || null;
+    const rates: Record<string, number> = {};
+    dailyChartData.forEach((d) => {
+      rates[d.dateStr] = d.percentage;
     });
+    return { dailyChartData, volume, bestHabit, rates };
+  }, [habits, weekDays, selectedDateStr, enrichedActive, todayKey, freezes]);
 
-    return {
-      selectedDayDone,
-      selectedDayPct,
-      totalHabits,
-      overallStreak,
-      totalCheckinsWeek,
-      totalPossibleWeek,
-      weeklyCompletionPct,
-      bestHabit: sortedByBest[0] || null,
-      dailyChartData
-    };
-  }, [habits, weekDays, selectedDateStr, enrichedHabits, todayKey]);
-
-  // Day Completion Rates map for the 7-day strip
-  const dayCompletionRates = useMemo(() => {
-    const map: Record<string, number> = {};
-    dashboardMetrics.dailyChartData.forEach((d) => {
-      map[d.dateStr] = d.percentage;
-    });
-    return map;
-  }, [dashboardMetrics.dailyChartData]);
-
-  // Honest Milestone Badges
   const badges: BadgeItem[] = useMemo(() => {
-    let totalLifetimeCheckins = 0;
-    habits.forEach((h) => {
-      totalLifetimeCheckins += Object.values(h.completedDates || {}).filter(Boolean).length;
-    });
-
-    const overallStreak = dashboardMetrics.overallStreak;
+    const lifetime = habits.reduce((acc, h) => acc + totalVotes(h), 0);
     const journalCount = Object.values(dailyJournals).filter((j) => j && j.trim().length > 0).length;
-    const stackedCount = habits.filter((h) => h.stackedOnHabitId).length;
-
+    const stackedCount = activeHabits.filter((h) => h.stackedOnHabitId).length;
+    const pct = (v: number, max: number) => Math.min(100, Math.round((v / max) * 100));
     return [
-      {
-        id: 'b1',
-        title: 'First Step',
-        desc: 'Log your first completed habit routine',
-        icon: Sparkles,
-        isUnlocked: totalLifetimeCheckins >= 1,
-        progressText: `${Math.min(1, totalLifetimeCheckins)}/1 Done`,
-        progressPct: Math.min(100, totalLifetimeCheckins >= 1 ? 100 : 0)
-      },
-      {
-        id: 'b2',
-        title: '3-Day Momentum',
-        desc: 'Maintain an active habit streak of at least 3 days',
-        icon: Flame,
-        isUnlocked: overallStreak >= 3,
-        progressText: `${Math.min(3, overallStreak)}/3 Days`,
-        progressPct: Math.min(100, Math.round((overallStreak / 3) * 100))
-      },
-      {
-        id: 'b3',
-        title: '7-Day Rhythm',
-        desc: 'Keep an active daily streak going for a full week',
-        icon: Award,
-        isUnlocked: overallStreak >= 7,
-        progressText: `${Math.min(7, overallStreak)}/7 Days`,
-        progressPct: Math.min(100, Math.round((overallStreak / 7) * 100))
-      },
-      {
-        id: 'b4',
-        title: 'Habit Stacker',
-        desc: 'Create at least 2 linked habit stacks',
-        icon: Layers,
-        isUnlocked: stackedCount >= 2,
-        progressText: `${Math.min(2, stackedCount)}/2 Stacks`,
-        progressPct: Math.min(100, Math.round((stackedCount / 2) * 100))
-      },
-      {
-        id: 'b5',
-        title: 'Century Club',
-        desc: 'Achieve 50 total lifetime check-ins',
-        icon: Award,
-        isUnlocked: totalLifetimeCheckins >= 50,
-        progressText: `${Math.min(50, totalLifetimeCheckins)}/50 Logs`,
-        progressPct: Math.min(100, Math.round((totalLifetimeCheckins / 50) * 100))
-      },
-      {
-        id: 'b6',
-        title: 'Mindful Soul',
-        desc: 'Write 3 daily reflection journal entries',
-        icon: Award,
-        isUnlocked: journalCount >= 3,
-        progressText: `${Math.min(3, journalCount)}/3 Notes`,
-        progressPct: Math.min(100, Math.round((journalCount / 3) * 100))
-      }
+      { id: 'b1', title: 'First step', desc: 'First goal met', icon: Footprints, isUnlocked: lifetime >= 1, progressText: `${Math.min(1, lifetime)} of 1`, progressPct: pct(lifetime, 1) },
+      { id: 'b2', title: '3 full days', desc: 'Every habit, 3 days running', icon: Flame, isUnlocked: overallStreak >= 3, progressText: `${Math.min(3, overallStreak)} of 3 days`, progressPct: pct(overallStreak, 3) },
+      { id: 'b3', title: 'A full week', desc: 'Every habit, 7 days running', icon: Award, isUnlocked: overallStreak >= 7, progressText: `${Math.min(7, overallStreak)} of 7 days`, progressPct: pct(overallStreak, 7) },
+      { id: 'b4', title: 'Stacker', desc: 'Two habits stacked', icon: Layers, isUnlocked: stackedCount >= 2, progressText: `${Math.min(2, stackedCount)} of 2 stacks`, progressPct: pct(stackedCount, 2) },
+      { id: 'b5', title: 'Fifty votes', desc: '50 goals met', icon: Sparkles, isUnlocked: lifetime >= 50, progressText: `${Math.min(50, lifetime)} of 50 votes`, progressPct: pct(lifetime, 50) },
+      { id: 'b6', title: 'Reflective', desc: 'Three reflections written', icon: BookOpen, isUnlocked: journalCount >= 3, progressText: `${Math.min(3, journalCount)} of 3 notes`, progressPct: pct(journalCount, 3) }
     ];
-  }, [habits, dashboardMetrics.overallStreak, dailyJournals]);
+  }, [habits, activeHabits, overallStreak, dailyJournals]);
 
-  // Toggle habit check-in for a specific date
-  const handleToggleHabitDate = (habitId: string, dateStr: string) => {
-    setHabits((prev) =>
-      prev.map((h) => {
-        if (h.id !== habitId) return h;
-        const currentDates = { ...(h.completedDates || {}) };
-        const nextVal = !currentDates[dateStr];
+  // ---------------------------------------------------------------------------
+  // Check-ins
+  // ---------------------------------------------------------------------------
+  const applyChange = (habitId: string, dateStr: string, change: EntryChange) => {
+    const habit = habits.find((h) => h.id === habitId);
+    if (!habit) return;
+    const result = applyEntryChange(habit, dateStr, change, todayKey);
+    if (!result.ok) {
+      if (result.reason !== 'invalid') showToast(LOCK_MESSAGES[result.reason]);
+      return;
+    }
+    const nextHabits = habits.map((h) => (h.id === habitId ? result.habit : h));
+    setHabits(nextHabits);
 
-        if (nextVal) {
-          currentDates[dateStr] = true;
-          triggerHaptic('success');
-          playCompletionChime(soundEnabled);
-          triggerCelebration();
-          if (h.identity) {
-            showToast(`+1 Vote cast: "${h.identity}"`);
-          } else {
-            showToast(`Checked off "${h.name}"`);
-          }
-
-          // Animation pop effect
-          setPopEffects((pe) => ({ ...pe, [`${habitId}-${dateStr}`]: Date.now() }));
-          setTimeout(() => {
-            setPopEffects((pe) => {
-              const copy = { ...pe };
-              delete copy[`${habitId}-${dateStr}`];
-              return copy;
-            });
-          }, 900);
-        } else {
-          delete currentDates[dateStr];
-          triggerHaptic('light');
-          playUncheckTone(soundEnabled);
-        }
-
-        const updatedHabit: Habit = { ...h, completedDates: currentDates };
-        const updatedStats = calculateHabitStats(updatedHabit, weekDays, todayKey);
-        return {
-          ...updatedHabit,
-          bestStreakRecord: Math.max(h.bestStreakRecord || 1, updatedStats.longestStreak)
-        };
-      })
-    );
+    // Side effects run once per tap, outside any state updater
+    if (!result.wasMet && result.isMet) {
+      const before = dayMetrics(habits, dateStr, freezes);
+      const after = dayMetrics(nextHabits, dateStr, freezes);
+      const dayComplete = after.active > 0 && after.met === after.active && before.met < before.active;
+      if (dayComplete) {
+        triggerHaptic('success');
+        playCompletionChime(soundEnabled);
+        setCelebrateKey(Date.now());
+        showToast(dateStr === todayKey ? 'Every habit done today. Well done.' : 'Every habit done that day.');
+      } else {
+        triggerHaptic('light');
+        playCompletionChime(soundEnabled);
+      }
+    } else if (result.wasMet && !result.isMet) {
+      triggerHaptic('light');
+      playUncheckTone(soundEnabled);
+    } else {
+      triggerHaptic('selection');
+    }
   };
 
-  // Identity Handlers (Custom & Pre-defined)
+  const handleToggleFreeze = (dateStr: string) => {
+    const result = toggleFreeze(freezes, dateStr, todayKey);
+    if (!result.ok) {
+      showToast(result.reason === 'limit' ? "You've used both sick days this month." : LOCK_MESSAGES['too-old']);
+      return;
+    }
+    triggerHaptic('selection');
+    setFreezes(result.freezes);
+    showToast(result.frozen ? 'Sick day set. Your streaks are safe.' : 'Sick day removed.');
+  };
+
+  // ---------------------------------------------------------------------------
+  // Identities
+  // ---------------------------------------------------------------------------
   const handleAddCustomIdentity = (identity: string) => {
     const trimmed = identity.trim();
     if (!trimmed) return;
-    setCustomIdentities((prev) => {
-      if (prev.includes(trimmed)) return prev;
-      const next = [trimmed, ...prev];
-      saveCustomIdentitiesToStorage(next);
-      return next;
-    });
-    // If it was previously marked as deleted, unmark it
-    setDeletedIdentities((prev) => {
-      if (!prev.includes(trimmed)) return prev;
-      const next = prev.filter((id) => id !== trimmed);
-      saveDeletedIdentitiesToStorage(next);
-      return next;
-    });
-    showToast(`Saved identity: "${trimmed}"`);
+    setCustomIdentities((prev) => (prev.includes(trimmed) ? prev : [trimmed, ...prev]));
+    setDeletedIdentities((prev) => prev.filter((id) => id !== trimmed));
   };
 
   const handleDeleteIdentity = (identity: string) => {
     const trimmed = identity.trim();
     if (!trimmed) return;
+    setDeletedIdentities((prev) => (prev.includes(trimmed) ? prev : [...prev, trimmed]));
+    setCustomIdentities((prev) => prev.filter((id) => id !== trimmed));
+    setHabits((prev) => prev.map((h) => (h.identity === trimmed ? { ...h, identity: undefined } : h)));
+    if (preselectedIdentity === trimmed) setPreselectedIdentity('');
+    showToast('Identity removed.');
+  };
 
-    // 1. Add to deleted identities list (to hide from predefined suggestions)
-    setDeletedIdentities((prev) => {
-      if (prev.includes(trimmed)) return prev;
-      const next = [...prev, trimmed];
-      saveDeletedIdentitiesToStorage(next);
-      return next;
-    });
-
-    // 2. Remove from customIdentities list (if present)
-    setCustomIdentities((prev) => {
-      const next = prev.filter((id) => id !== trimmed);
-      saveCustomIdentitiesToStorage(next);
-      return next;
-    });
-
-    // 3. Unlink from any existing habits that held this identity
-    setHabits((prev) =>
-      prev.map((h) => (h.identity === trimmed ? { ...h, identity: undefined } : h))
-    );
-
-    // 4. Clear preselected identity if matching
-    if (preselectedIdentity === trimmed) {
-      setPreselectedIdentity('');
+  // ---------------------------------------------------------------------------
+  // Coach
+  // ---------------------------------------------------------------------------
+  const handleCoachSendMessage = async (text: string) => {
+    const history = chatMessages;
+    const userMsg: ChatMessage = { id: newId('msg'), role: 'user', content: text, timestamp: new Date().toISOString() };
+    setChatMessages((prev) => [...prev, userMsg]);
+    setIsCoachLoading(true);
+    try {
+      const reply = await askHabitCoach({
+        prompt: text,
+        history,
+        identities: identitySummaries,
+        habits: enrichedActive,
+        overallStreak,
+        journals: dailyJournals,
+        settings: coachSettings
+      });
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: newId('msg'),
+          role: 'assistant',
+          content: reply.content,
+          timestamp: new Date().toISOString(),
+          source: reply.source,
+          offlineReason: reply.offlineReason,
+          suggestedHabit: reply.suggestedHabit
+        }
+      ]);
+    } catch {
+      showToast('Could not reach the coach right now.');
+    } finally {
+      setIsCoachLoading(false);
     }
-
-    showToast(`Deleted identity: "${trimmed}"`);
   };
 
-  const handleRestoreDefaultIdentities = () => {
-    setDeletedIdentities([]);
-    saveDeletedIdentitiesToStorage([]);
-    showToast('Restored all default identity suggestions! ✨');
+  const handleQuickAddSuggestedHabit = (suggested: CoachSuggestedHabit, messageId: string) => {
+    triggerHaptic('success');
+    const anchorOk = suggested.stackedOnHabitId && activeHabits.some((h) => h.id === suggested.stackedOnHabitId);
+    const newHabit: Habit = {
+      id: newId('h'),
+      name: suggested.name,
+      category: suggested.category,
+      identity: suggested.identity,
+      days: [...suggested.days],
+      goal: suggested.goal,
+      entries: {},
+      priorStreak: 0,
+      priorBestStreak: 0,
+      note: suggested.note,
+      time: suggested.time,
+      location: suggested.location,
+      stackedOnHabitId: anchorOk ? suggested.stackedOnHabitId : undefined,
+      createdAt: new Date().toISOString()
+    };
+    setHabits((prev) => [newHabit, ...prev]);
+    setChatMessages((prev) => prev.map((m) => (m.id === messageId ? { ...m, habitAdded: true } : m)));
+    showToast(`Added "${suggested.name}".`);
   };
 
+  const handleAskCoachAboutIdentity = (identity: string) => {
+    goToTab('coach');
+    void handleCoachSendMessage(`How can I reinforce my identity "${identity}" and build consistent daily evidence?`);
+  };
 
+  // ---------------------------------------------------------------------------
   // Habit CRUD
-  const handleOpenAddModal = (catId?: string, identity?: string) => {
+  // ---------------------------------------------------------------------------
+  const handleOpenAddForm = (identity?: string) => {
     triggerHaptic('selection');
     setEditingHabit(null);
-    if (catId && catId !== 'All') setSelectedCategory(catId);
     setPreselectedIdentity(identity || '');
-    setIsHabitModalOpen(true);
+    setIsHabitFormOpen(true);
   };
 
-  const handleOpenEditModal = (habit: Habit) => {
+  const handleOpenEditForm = (habit: Habit) => {
     triggerHaptic('selection');
     setEditingHabit(habit);
-    setIsHabitModalOpen(true);
+    setIsHabitFormOpen(true);
   };
 
-  const handleSaveHabit = (habitData: Partial<Habit>) => {
+  const handleSaveHabit = (data: Partial<Habit>) => {
     if (editingHabit) {
       setHabits((prev) =>
-        prev.map((h) =>
-          h.id === editingHabit.id
-            ? {
-                ...h,
-                ...habitData,
-                name: habitData.name || h.name,
-                category: habitData.category || h.category,
-                time: habitData.time || h.time,
-                location: habitData.location || h.location,
-                stackedOnHabitId: habitData.stackedOnHabitId,
-                targetPerWeek: habitData.targetPerWeek || h.targetPerWeek,
-                note: habitData.note !== undefined ? habitData.note : h.note,
-                identity: habitData.identity !== undefined ? habitData.identity : h.identity
-              }
-            : h
-        )
+        prev.map((h) => {
+          if (h.id !== editingHabit.id) return h;
+          const withGoal = data.goal ? changeGoal(h, data.goal) : h;
+          return {
+            ...withGoal,
+            name: data.name || h.name,
+            category: data.category || h.category,
+            identity: data.identity,
+            time: data.time ?? h.time,
+            location: data.location ?? h.location,
+            stackedOnHabitId: data.stackedOnHabitId,
+            days: data.days && data.days.length ? data.days : h.days,
+            note: data.note ?? h.note
+          };
+        })
       );
-      showToast(`Updated "${habitData.name}"`);
+      showToast('Changes saved.');
     } else {
-      // Create new habit with empty completedDates
       const newHabit: Habit = {
-        id: `h_${Date.now()}`,
-        name: habitData.name || 'Untitled Habit',
-        category: habitData.category || 'Fitness',
-        time: habitData.time || '07:00',
-        location: habitData.location || 'Home',
-        stackedOnHabitId: habitData.stackedOnHabitId,
-        targetPerWeek: habitData.targetPerWeek || 5,
+        id: newId('h'),
+        name: data.name || 'New habit',
+        category: data.category || 'Personal',
+        identity: data.identity,
+        days: data.days && data.days.length ? data.days : [0, 1, 2, 3, 4, 5, 6],
+        goal: data.goal || { kind: 'check' },
+        entries: {},
         priorStreak: 0,
-        bestStreakRecord: 1,
-        note: habitData.note || 'Small daily steps build lasting consistency',
-        identity: habitData.identity,
-        completedDates: {},
+        priorBestStreak: 0,
+        note: data.note || '',
+        time: data.time ?? '',
+        location: data.location ?? '',
+        stackedOnHabitId: data.stackedOnHabitId,
         createdAt: new Date().toISOString()
       };
       setHabits((prev) => [newHabit, ...prev]);
-      showToast(`Added: "${newHabit.name}"`);
+      showToast(`Added "${newHabit.name}".`);
     }
-    setIsHabitModalOpen(false);
+    setIsHabitFormOpen(false);
+    setPreselectedIdentity('');
   };
 
-  const handleDeleteHabit = (id: string) => {
-    triggerHaptic('light');
-    // Clean up dangling pointers: if any habit was stacked on this deleted habit, clear stackedOnHabitId (Fixes Bug 7)
-    setHabits((prev) =>
-      prev
-        .filter((h) => h.id !== id)
-        .map((h) => (h.stackedOnHabitId === id ? { ...h, stackedOnHabitId: undefined } : h))
-    );
-    showToast('Habit removed');
+  const handleArchiveHabit = (id: string) => {
+    const habit = habits.find((h) => h.id === id);
+    setHabits((prev) => prev.map((h) => (h.id === id ? { ...h, archivedAt: new Date().toISOString() } : h)));
+    setDetailHabitId(null);
+    if (habit) showToast(`Archived "${habit.name}". Its history is kept.`);
   };
 
-  const handleClearAllHabits = () => {
+  const handleRestoreHabit = (id: string) => {
+    triggerHaptic('selection');
+    setHabits((prev) => prev.map((h) => (h.id === id ? { ...h, archivedAt: undefined } : h)));
+    showToast('Habit restored.');
+  };
+
+  const handleDeleteForever = (id: string) => {
     triggerHaptic('warning');
-    setHabits([]);
-    clearAllHabitsFromStorage();
-    showToast('All habits cleared.');
+    setHabits((prev) => prev.filter((h) => h.id !== id).map((h) => (h.stackedOnHabitId === id ? { ...h, stackedOnHabitId: undefined } : h)));
+    showToast('Habit deleted permanently.');
   };
 
   const handleLoadTemplates = () => {
     triggerHaptic('success');
-    const defaults = getInitialHabits();
-    setHabits(defaults);
-    saveHabitsToStorage(defaults);
-    showToast('Loaded starter habits template.');
+    setHabits(templateHabits(new Date().toISOString()));
+    setFreezes([]);
+    showToast('Loaded the starter habits. They start with no check-ins.');
   };
 
-  // Schedule notifications with Capacitor & sync per-habit times
-  const handleSaveNotifications = async (cfgToSave: NotificationConfig = notifications) => {
-    try {
-      const success = await scheduleAllNotifications(cfgToSave, habits);
-      if (success) {
-        showToast(
-          cfgToSave.enabled
-            ? 'Notifications & per-habit alarms scheduled!'
-            : 'Notifications disabled.'
-        );
-      } else {
-        showToast('Notification preferences saved.');
-      }
-    } catch {
-      showToast('Notification preferences saved.');
+  const handleSaveNotifications = async (cfg: NotificationConfig) => {
+    setNotifications(cfg);
+    if (!cfg.enabled) {
+      await syncReminders([], true);
+      showToast('Notifications turned off.');
+      return;
     }
-    setIsNotifModalOpen(false);
+    const granted = await requestReminderPermission();
+    if (!granted) {
+      showToast('Notifications are blocked. Allow them for Habit Tracker in Android settings.');
+      return;
+    }
+    const result = await syncReminders(planReminders({ habits, config: cfg, now: new Date(), freezes }), true);
+    showToast(result === 'scheduled' ? 'Reminders scheduled for your habit days.' : 'Reminder settings saved.');
   };
 
-  // Selected Day Display info
-  const selectedDayInfo = useMemo(() => {
-    const found = weekDays.find((d) => d.dateStr === selectedDateStr);
-    if (found) return found;
-    const d = parseDateKey(selectedDateStr);
-    return {
-      key: 'Day',
-      label: 'Day',
-      full: 'Selected Day',
-      dateStr: selectedDateStr,
-      displayDate: `${d.getMonth() + 1}/${d.getDate()}`,
-      dayNumber: d.getDate(),
-      isToday: selectedDateStr === todayKey,
-      isFuture: selectedDateStr > todayKey
-    };
-  }, [weekDays, selectedDateStr, todayKey]);
+  // ---------------------------------------------------------------------------
+  // Render
+  // ---------------------------------------------------------------------------
+  const sheetHabit = entrySheet ? habits.find((h) => h.id === entrySheet.habitId) : undefined;
+  const sheetDay = entrySheet ? weekDays.find((d) => d.dateStr === entrySheet.dateStr) : undefined;
+  const detailHabit = detailHabitId ? enrichedAll.find((h) => h.id === detailHabitId) : undefined;
+  const backupData: BackupData = { habits, journals: dailyJournals, freezes, customIdentities, deletedIdentities };
 
-  const todayDateFormatted = useMemo(() => {
-    return new Intl.DateTimeFormat('en-US', {
-      weekday: 'short',
-      month: 'short',
-      day: 'numeric'
-    }).format(parseDateKey(todayKey));
-  }, [todayKey]);
+  if (!isHydrated) return null;
 
   return (
-    <div
-      className={`min-h-screen transition-colors duration-200 ${
-        isDarkMode ? 'bg-[#070b12] text-slate-100' : 'bg-slate-50 text-slate-900'
-      } pb-20 antialiased`}
-    >
-      {/* Toast Notification */}
-      {celebrationToast && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-2xl bg-teal-600 text-white text-xs sm:text-sm font-bold shadow-xl animate-check-pop flex items-center gap-2 select-none">
-          <Sparkles className="w-4 h-4" />
-          <span>{celebrationToast}</span>
+    <div className="min-h-dvh bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-28 antialiased">
+      {toast && (
+        <div
+          role="status"
+          className="fixed left-1/2 -translate-x-1/2 bottom-[calc(5.5rem+env(safe-area-inset-bottom))] z-[60] w-max max-w-[92vw] text-center px-4 py-2.5 rounded-full bg-slate-900 dark:bg-slate-100 text-slate-50 dark:text-slate-900 text-sm font-medium shadow-lg animate-fade-up"
+        >
+          {toast}
         </div>
       )}
 
-      {/* Main Header */}
-      <Header
-        isDarkMode={isDarkMode}
-        onToggleDarkMode={() => setIsDarkMode((prev) => !prev)}
-        soundEnabled={soundEnabled}
-        onToggleSound={() => {
-          setNotifications((n) => ({ ...n, soundEnabled: !(n.soundEnabled ?? true) }));
-        }}
-        onOpenAddModal={() => handleOpenAddModal(selectedCategory)}
-        onOpenNotifModal={() => setIsNotifModalOpen(true)}
-        onOpenBackupModal={() => setIsBackupModalOpen(true)}
-        logoTapped={logoTapped}
-        onTapLogo={() => {
-          setLogoTapped(true);
-          triggerHaptic('light');
-          setTimeout(() => setLogoTapped(false), 800);
-        }}
-        todayDateFormatted={todayDateFormatted}
-      />
+      <Header onOpenAddModal={() => handleOpenAddForm()} onOpenSettings={() => setIsSettingsOpen(true)} />
 
-      {/* Main Container */}
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-5 sm:pt-6 space-y-6">
-        {/* Navigation Tabs */}
-        <div className="flex items-center gap-1.5 p-1.5 rounded-2xl bg-slate-200/60 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-800 text-xs font-bold overflow-x-auto scrollbar-none">
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic('selection');
-              setActiveTab('dashboard');
+      <main className="max-w-xl mx-auto px-4 pt-3 space-y-6">
+        {activeTab === 'today' && (
+          <TodayView
+            habits={enrichedActive}
+            totalHabitCount={activeHabits.length}
+            weekDays={weekDays}
+            weekOffset={weekOffset}
+            selectedDateStr={selectedDateStr}
+            todayKey={todayKey}
+            freezes={freezes}
+            overallStreak={overallStreak}
+            dayDone={selectedMetrics.met}
+            dayTotal={selectedMetrics.active}
+            dayCompletionRates={weekData.rates}
+            celebrateKey={celebrateKey}
+            journalText={dailyJournals[selectedDateStr] || ''}
+            onSelectDate={setSelectedDateStr}
+            onChangeWeekOffset={(offset) => {
+              setWeekOffset(offset);
+              const days = getWeekDates(offset, todayKey);
+              setSelectedDateStr((days.find((d) => d.isToday) ?? days[0]).dateStr);
             }}
-            className={`flex-1 inline-flex items-center justify-center gap-2 py-2 px-3.5 rounded-xl transition-all cursor-pointer whitespace-nowrap ${
-              activeTab === 'dashboard'
-                ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <LayoutDashboard className="w-4 h-4" />
-            <span>Dashboard</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic('selection');
-              setActiveTab('identity');
+            onBackToToday={() => {
+              setWeekOffset(0);
+              setSelectedDateStr(todayKey);
             }}
-            className={`flex-1 inline-flex items-center justify-center gap-2 py-2 px-3.5 rounded-xl transition-all cursor-pointer whitespace-nowrap ${
-              activeTab === 'identity'
-                ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <UserCheck className="w-4 h-4" />
-            <span>Identity Hub ({identitySummaries.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic('selection');
-              setActiveTab('stacks');
+            onToggle={(id) => applyChange(id, selectedDateStr, { type: 'toggle' })}
+            onIncrement={(id) => {
+              const h = habits.find((x) => x.id === id);
+              if (h) applyChange(id, selectedDateStr, { type: 'count', value: progressOn(h, selectedDateStr) + 1 });
             }}
-            className={`flex-1 inline-flex items-center justify-center gap-2 py-2 px-3.5 rounded-xl transition-all cursor-pointer whitespace-nowrap ${
-              activeTab === 'stacks'
-                ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Layers className="w-4 h-4" />
-            <span>Habit Stacks ({habitStacksChains.length})</span>
-          </button>
+            onToggleStep={(id, stepId) => applyChange(id, selectedDateStr, { type: 'step', stepId })}
+            onOpenEntry={(id) => setEntrySheet({ habitId: id, dateStr: selectedDateStr })}
+            onOpenDetail={(id) => setDetailHabitId(id)}
+            onLocked={(reason) => showToast(LOCK_MESSAGES[reason])}
+            onChangeJournal={(dateStr, text) => setDailyJournals((prev) => ({ ...prev, [dateStr]: text }))}
+            onToggleFreeze={handleToggleFreeze}
+            onAddHabit={() => handleOpenAddForm()}
+            onLoadTemplates={handleLoadTemplates}
+          />
+        )}
 
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic('selection');
-              setActiveTab('heatmap');
-            }}
-            className={`flex-1 inline-flex items-center justify-center gap-2 py-2 px-3.5 rounded-xl transition-all cursor-pointer whitespace-nowrap ${
-              activeTab === 'heatmap'
-                ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Calendar className="w-4 h-4" />
-            <span>20-Week Heatmap</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              triggerHaptic('selection');
-              setActiveTab('badges');
-            }}
-            className={`flex-1 inline-flex items-center justify-center gap-2 py-2 px-3.5 rounded-xl transition-all cursor-pointer whitespace-nowrap ${
-              activeTab === 'badges'
-                ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-xs'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-            }`}
-          >
-            <Award className="w-4 h-4" />
-            <span>Badges ({badges.filter((b) => b.isUnlocked).length}/{badges.length})</span>
-          </button>
-        </div>
-
-        {/* TAB 1: DASHBOARD */}
-        {activeTab === 'dashboard' && (
+        {activeTab === 'progress' && (
           <div className="space-y-6">
-            {/* Dynamic Week Navigator */}
-            <WeekNavigator
-              weekDays={weekDays}
-              selectedDateStr={selectedDateStr}
-              onSelectDate={(dateStr) => setSelectedDateStr(dateStr)}
-              weekOffset={weekOffset}
-              onChangeWeekOffset={handleChangeWeekOffset}
-              dayCompletionRates={dayCompletionRates}
+            <h1 className="font-serif text-[32px] leading-tight font-semibold text-slate-900 dark:text-slate-50">Progress</h1>
+            <WeekSummaryCard
+              met={weekData.volume.met}
+              possible={weekData.volume.possible}
+              pct={weekData.volume.pct}
+              overallStreak={overallStreak}
+              bestHabit={weekData.bestHabit}
+              isCurrentWeek={weekOffset === 0}
             />
-
-            {/* Dashboard Stats Cards */}
-            <DashboardStats
-              selectedDayDone={dashboardMetrics.selectedDayDone}
-              totalHabits={dashboardMetrics.totalHabits}
-              selectedDayPct={dashboardMetrics.selectedDayPct}
-              selectedDayLabel={selectedDayInfo.isToday ? 'Today' : selectedDayInfo.label}
-              overallStreak={dashboardMetrics.overallStreak}
-              totalCheckinsWeek={dashboardMetrics.totalCheckinsWeek}
-              totalPossibleWeek={dashboardMetrics.totalPossibleWeek}
-              weeklyCompletionPct={dashboardMetrics.weeklyCompletionPct}
-              bestHabit={dashboardMetrics.bestHabit}
-            />
-
-            {/* Daily 1-Sentence Reflection Card */}
-            <DailyReflectionCard
-              selectedDateStr={selectedDateStr}
-              selectedDisplayDate={selectedDayInfo.displayDate}
-              journalText={dailyJournals[selectedDateStr] || ''}
-              onChangeJournal={(dateStr, text) => {
-                setDailyJournals((prev) => ({ ...prev, [dateStr]: text }));
+            <HeatmapTab
+              habits={habits}
+              freezes={freezes}
+              todayKey={todayKey}
+              onSelectDate={(dateStr) => {
+                setWeekOffset(getWeekOffsetForDate(dateStr, todayKey));
+                setSelectedDateStr(dateStr);
+                goToTab('today');
               }}
             />
-
-            {/* Habits Matrix Table */}
-            <HabitTable
-              habits={filteredHabits}
-              allHabitsCount={habits.length}
-              categoryCounts={categoryCounts}
-              weekDays={weekDays}
-              selectedDateStr={selectedDateStr}
-              categories={CATEGORIES}
-              selectedCategory={selectedCategory}
-              onSelectCategory={(catId) => setSelectedCategory(catId)}
-              searchQuery={searchQuery}
-              onSearchChange={(q) => setSearchQuery(q)}
-              onToggleHabitDate={handleToggleHabitDate}
-              onOpenEditModal={handleOpenEditModal}
-              onDeleteHabit={handleDeleteHabit}
-              onOpenAddModal={() => handleOpenAddModal(selectedCategory)}
-              onLoadTemplates={handleLoadTemplates}
-              popEffects={popEffects}
-            />
-
-            {/* Weekly Progress Trend Chart */}
-            <WeeklyChart
-              chartData={dashboardMetrics.dailyChartData}
-              isDarkMode={isDarkMode}
-            />
+            <WeeklyChart chartData={weekData.dailyChartData} isDarkMode={resolvedTheme === 'dark'} />
+            <MilestoneRow badges={badges} />
           </div>
         )}
 
-        {/* TAB 2: IDENTITY HUB */}
         {activeTab === 'identity' && (
-          <IdentityTab
+          <div className="space-y-8">
+            <IdentityTab
+              identities={identitySummaries}
+              onOpenAddModalWithCategory={(_catId, identity) => handleOpenAddForm(identity)}
+              onAddCustomIdentity={(identity) => {
+                handleAddCustomIdentity(identity);
+                showToast('Identity saved.');
+              }}
+              onDeleteIdentity={handleDeleteIdentity}
+              onAskCoachAboutIdentity={handleAskCoachAboutIdentity}
+            />
+            <StacksTab chains={habitStacksChains} onOpenAddModal={() => handleOpenAddForm()} />
+          </div>
+        )}
+
+        {activeTab === 'coach' && (
+          <CoachChat
             identities={identitySummaries}
-            onOpenAddModalWithCategory={(catId, identity) => handleOpenAddModal(catId, identity)}
-            onAddCustomIdentity={handleAddCustomIdentity}
-            onDeleteIdentity={handleDeleteIdentity}
-          />
-        )}
-
-        {/* TAB 2: HABIT STACKS */}
-        {activeTab === 'stacks' && (
-          <StacksTab
-            chains={habitStacksChains}
-            onOpenAddModal={() => handleOpenAddModal('Fitness')}
-          />
-        )}
-
-        {/* TAB 3: HEATMAP */}
-        {activeTab === 'heatmap' && (
-          <HeatmapTab
-            habits={habits}
-            todayKey={todayKey}
-            onSelectDate={(dateStr) => {
-              const targetOffset = getWeekOffsetForDate(dateStr, todayKey);
-              setWeekOffset(targetOffset);
-              setSelectedDateStr(dateStr);
-              setActiveTab('dashboard');
+            habits={enrichedActive}
+            overallStreak={overallStreak}
+            chatMessages={chatMessages}
+            coachSettings={coachSettings}
+            onSendMessage={handleCoachSendMessage}
+            onClearHistory={() => {
+              triggerHaptic('light');
+              setChatMessages([]);
+              showToast('Conversation cleared.');
             }}
+            onUpdateSettings={(s) => {
+              setCoachSettings(s);
+              showToast('Coach settings saved.');
+            }}
+            onGrantConsent={() => {
+              triggerHaptic('success');
+              setCoachSettings((s) => ({ ...s, consentVersion: COACH_CONSENT_VERSION, consentAt: new Date().toISOString() }));
+              showToast(coachSettings.apiKey ? 'Cloud AI on.' : 'Cloud AI allowed. Add your Groq key in coach settings.');
+            }}
+            onDeclineConsent={() => {
+              setCoachSettings((s) => ({ ...s, provider: 'local-only' }));
+              showToast('The offline coach will answer. Nothing leaves your phone.');
+            }}
+            onWithdrawConsent={() => {
+              setCoachSettings((s) => ({ ...s, provider: 'local-only', consentVersion: undefined, consentAt: undefined }));
+              showToast('Stopped sharing with Groq. The offline coach will answer.');
+            }}
+            onQuickAddHabit={handleQuickAddSuggestedHabit}
+            isLoading={isCoachLoading}
           />
         )}
-
-        {/* TAB 4: BADGES */}
-        {activeTab === 'badges' && <BadgesTab badges={badges} />}
       </main>
 
-      {/* Modals */}
-      <HabitModal
-        isOpen={isHabitModalOpen}
-        onClose={() => {
-          setIsHabitModalOpen(false);
-          setPreselectedIdentity('');
-        }}
-        onSaveHabit={handleSaveHabit}
-        editingHabit={editingHabit}
-        habits={habits}
-        categories={CATEGORIES}
-        defaultCategory={selectedCategory === 'All' ? 'Fitness' : selectedCategory}
-        initialIdentity={preselectedIdentity}
-        customIdentities={customIdentities}
-        deletedIdentities={deletedIdentities}
-        onAddCustomIdentity={handleAddCustomIdentity}
-        onDeleteCustomIdentity={handleDeleteIdentity}
-        onDeletePredefinedIdentity={handleDeleteIdentity}
-        onRestoreDefaultIdentities={handleRestoreDefaultIdentities}
-      />
+      <BottomNav active={activeTab} onChange={goToTab} />
 
-      <NotificationModal
-        isOpen={isNotifModalOpen}
-        onClose={() => setIsNotifModalOpen(false)}
-        config={notifications}
-        onChangeConfig={(newCfg) => setNotifications(newCfg)}
-        onSave={handleSaveNotifications}
-        habits={habits}
-      />
+      {sheetHabit && entrySheet && (
+        <DayEntrySheet
+          habit={sheetHabit}
+          dateStr={entrySheet.dateStr}
+          dayLabel={sheetDay ? `${sheetDay.full} ${sheetDay.displayDate}` : entrySheet.dateStr}
+          onSetCount={(value) => applyChange(sheetHabit.id, entrySheet.dateStr, { type: 'count', value })}
+          onToggleStep={(stepId) => applyChange(sheetHabit.id, entrySheet.dateStr, { type: 'step', stepId })}
+          onClose={() => setEntrySheet(null)}
+        />
+      )}
 
-      <BackupModal
-        isOpen={isBackupModalOpen}
-        onClose={() => setIsBackupModalOpen(false)}
-        habits={habits}
-        journals={dailyJournals}
-        customIdentities={customIdentities}
-        deletedIdentities={deletedIdentities}
-        onImportSuccess={(newHabits, newJournals, importedCustomIdentities, importedDeletedIdentities) => {
-          setHabits(newHabits);
-          setDailyJournals(newJournals);
-          if (importedCustomIdentities !== undefined) {
-            setCustomIdentities(importedCustomIdentities);
-            saveCustomIdentitiesToStorage(importedCustomIdentities);
-          }
-          if (importedDeletedIdentities !== undefined) {
-            setDeletedIdentities(importedDeletedIdentities);
-            saveDeletedIdentitiesToStorage(importedDeletedIdentities);
-          }
-        }}
-        onResetDefaults={() => {
-          setHabits(getInitialHabits());
-          setDailyJournals({
-            [getTodayDateKey()]: 'Fresh start with clear intentions and momentum.'
-          });
-          setCustomIdentities([]);
-          saveCustomIdentitiesToStorage([]);
-          setDeletedIdentities([]);
-          saveDeletedIdentitiesToStorage([]);
-        }}
-        onClearAllHabits={handleClearAllHabits}
-        showToast={showToast}
-      />
+      {detailHabit && (
+        <HabitDetailSheet
+          habit={detailHabit}
+          todayKey={todayKey}
+          freezes={freezes}
+          onClose={() => setDetailHabitId(null)}
+          onArchive={() => handleArchiveHabit(detailHabit.id)}
+          onEdit={() => {
+            setDetailHabitId(null);
+            handleOpenEditForm(detailHabit);
+          }}
+        />
+      )}
+
+      {isHabitFormOpen && (
+        <HabitFormSheet
+          onClose={() => {
+            setIsHabitFormOpen(false);
+            setPreselectedIdentity('');
+          }}
+          onSaveHabit={handleSaveHabit}
+          editingHabit={editingHabit}
+          habits={activeHabits}
+          categories={CATEGORIES}
+          defaultCategory={editingHabit?.category ?? 'Personal'}
+          initialIdentity={preselectedIdentity}
+          customIdentities={customIdentities}
+          deletedIdentities={deletedIdentities}
+          onAddCustomIdentity={handleAddCustomIdentity}
+        />
+      )}
+
+      {isSettingsOpen && (
+        <SettingsScreen
+          onClose={() => setIsSettingsOpen(false)}
+          theme={theme}
+          onChangeTheme={(t) => {
+            triggerHaptic('selection');
+            setTheme(t);
+          }}
+          soundEnabled={soundEnabled}
+          onToggleSound={() => setNotifications((n) => ({ ...n, soundEnabled: !(n.soundEnabled ?? true) }))}
+          notifications={notifications}
+          onSaveNotifications={(cfg) => void handleSaveNotifications(cfg)}
+          habits={habits}
+          backupData={backupData}
+          onImport={(data) => {
+            setHabits(data.habits);
+            setDailyJournals(data.journals);
+            setFreezes(data.freezes);
+            setCustomIdentities(data.customIdentities);
+            setDeletedIdentities(data.deletedIdentities);
+          }}
+          onLoadStarter={handleLoadTemplates}
+          onClearAll={() => {
+            triggerHaptic('warning');
+            setHabits([]);
+            setFreezes([]);
+            showToast('All habits cleared.');
+          }}
+          onOpenHabit={(id) => {
+            setIsSettingsOpen(false);
+            setDetailHabitId(id);
+          }}
+          onRestoreHabit={handleRestoreHabit}
+          onDeleteForever={handleDeleteForever}
+          showToast={showToast}
+        />
+      )}
     </div>
   );
 }
